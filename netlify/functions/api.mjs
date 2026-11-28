@@ -66,6 +66,22 @@ const hashPass = (pass, salt) => crypto.scryptSync(String(pass), salt, 32).toStr
 
 function publicUser(u) { return { nick: u.nick, sec: u.sec || 0, created: u.created }; }
 
+// ---------- роли (3D World Update): ADMIN — только аккаунт владельца. Почта владельца хранится
+// в переменной окружения Netlify OWNER_EMAIL и никогда не попадает в клиентский код.
+const roleOf = (u, env) => (u && env.OWNER_EMAIL && u.email === String(env.OWNER_EMAIL).trim().toLowerCase()) ? "ADMIN" : "PLAYER";
+const ACC = { glasses: ["sun", "round", "rect", "color"], hat: ["cap_red", "cap_blue", "cap_black", "panama", "beanie", "crown"], extra: ["phones", "backpack"] };
+function cleanLook(l, role) {
+  l = l && typeof l === "object" ? l : {};
+  const color = /^#[0-9a-f]{6}$/i.test(String(l.color || "")) ? String(l.color).toLowerCase() : "#ff8a2a";
+  return {
+    color,
+    rainbow: role === "ADMIN" && !!l.rainbow,          // Rainbow нельзя получить, купить или включить обычному игроку
+    glasses: ACC.glasses.includes(l.glasses) ? l.glasses : null,
+    hat: ACC.hat.includes(l.hat) ? l.hat : null,
+    extras: Array.isArray(l.extras) ? [...new Set(l.extras.filter((x) => ACC.extra.includes(x)))] : [],
+  };
+}
+
 // ---------- комнаты
 function genCode() {
   const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -175,6 +191,27 @@ export async function handle(body, { store, env = {}, ip = "" }) {
       const user = await store.get("users/" + p.uid, { type: "json" });
       if (!user) fail(401, "Аккаунт не найден");
       return { user: publicUser(user) };
+    }
+
+    case "profile": {
+      const p = auth();
+      const user = await store.get("users/" + p.uid, { type: "json" });
+      if (!user) fail(401, "Аккаунт не найден");
+      const role = roleOf(user, env);
+      return { uid: p.uid, nick: user.nick, role, look: user.look ? cleanLook(user.look, role) : null };
+    }
+
+    case "profile_set": {
+      const p = auth();
+      let out = null, role = "PLAYER";
+      await update(store, "users/" + p.uid, (u) => {
+        if (!u) fail(401, "Аккаунт не найден");
+        role = roleOf(u, env);
+        out = cleanLook(body.look, role);
+        u.look = out; u.lookAt = now();
+        return u;
+      });
+      return { role, look: out };
     }
 
     case "rooms": {
@@ -335,7 +372,7 @@ export default async (req, context) => {
   try {
     const { getStore } = await import("@netlify/blobs");
     const store = getStore({ name: "geofront", consistency: "strong" });
-    const out = await handle(body, { store, env: { GF_SECRET: process.env.GF_SECRET }, ip: context && context.ip });
+    const out = await handle(body, { store, env: { GF_SECRET: process.env.GF_SECRET, OWNER_EMAIL: process.env.OWNER_EMAIL }, ip: context && context.ip });
     return Response.json(out, { headers: CORS });
   } catch (e) {
     const code = e instanceof HttpError ? e.code : 500;

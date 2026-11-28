@@ -10,6 +10,9 @@ const MAX_OP = 400_000;          // макс. размер одной опера
 const MAX_SNAP = 3_000_000;      // макс. размер снимка карты (байт)
 
 const now = () => Date.now();
+// фильтр оскорблений на сервере (клиентский фильтр можно выключить только для себя)
+const BAD = /(х[уy][йияюеёeё]|п[иi]зд|[её]б[ауеи]|еб[ауеинл]|бля|сук[аиу]|мудак|мудил|п[иеi]д[оа]р|гандон|шлюх|залуп|долбо|уеб|ху[йе]л|f+u+c+k|sh[i1]t|b[i1]tch|cunt|n[i1]gg|fag+ot|whore)/i;
+const censor = (t) => String(t).split(/(\s+)/).map((w) => (BAD.test(w) ? w.charAt(0) + "*".repeat(Math.max(2, w.length - 1)) : w)).join("");
 const sha = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
 const b64u = (b) => Buffer.from(b).toString("base64url");
 const clean = (s, n) => String(s == null ? "" : s).replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, n);
@@ -70,17 +73,53 @@ function publicUser(u) { return { nick: u.nick, sec: u.sec || 0, created: u.crea
 // в переменной окружения Netlify OWNER_EMAIL и никогда не попадает в клиентский код.
 const roleOf = (u, env) => (u && env.OWNER_EMAIL && u.email === String(env.OWNER_EMAIL).trim().toLowerCase()) ? "ADMIN" : "PLAYER";
 const ACC = { glasses: ["sun", "round", "rect", "color"], hat: ["cap_red", "cap_blue", "cap_black", "panama", "beanie", "crown"], extra: ["phones", "backpack"] };
-function cleanLook(l, role) {
+const EMOTES_BASE = ["wave", "like", "heart", "clap", "laugh", "dance", "surprise", "punch"];
+// GeoPoints: что можно открыть и сколько стоит. Rainbow не продаётся никогда.
+const SHOP = { crown: 300, color: 120, backpack: 100, phones: 80, cap_black: 60, robot: 120, flip: 150, celebrate: 80, confetti: 100, bow: 60, disco: 200 };
+const EMOTES_ALL = [...EMOTES_BASE, "robot", "flip", "celebrate", "confetti", "bow", "disco"];
+const owns = (u, role, item) => role === "ADMIN" || !(item in SHOP) || ((u && u.owned) || []).includes(item);
+function cleanLook(l, role, u) {
   l = l && typeof l === "object" ? l : {};
   const color = /^#[0-9a-f]{6}$/i.test(String(l.color || "")) ? String(l.color).toLowerCase() : "#ff8a2a";
+  const ok = (cat, v) => ACC[cat].includes(v) && owns(u, role, v);
   return {
     color,
     rainbow: role === "ADMIN" && !!l.rainbow,          // Rainbow нельзя получить, купить или включить обычному игроку
-    glasses: ACC.glasses.includes(l.glasses) ? l.glasses : null,
-    hat: ACC.hat.includes(l.hat) ? l.hat : null,
-    extras: Array.isArray(l.extras) ? [...new Set(l.extras.filter((x) => ACC.extra.includes(x)))] : [],
+    glasses: ok("glasses", l.glasses) ? l.glasses : null,
+    hat: ok("hat", l.hat) ? l.hat : null,
+    extras: Array.isArray(l.extras) ? [...new Set(l.extras.filter((x) => ok("extra", x)))] : [],
   };
 }
+const day = () => new Date().toISOString().slice(0, 10);
+const QUESTS = [
+  { id: "login", n: "Зайти в игру сегодня", goal: 1, gp: 25 },
+  { id: "online10", n: "Провести 10 минут в онлайне", goal: 600, gp: 30 },
+  { id: "ops5", n: "Сделать 5 изменений карты в онлайн-комнате", goal: 5, gp: 20 },
+  { id: "chat3", n: "Написать 3 сообщения в чат комнаты", goal: 3, gp: 10 },
+];
+const ACHIEVE = [
+  { id: "hour", n: "Провести в онлайне 1 час", gp: 100, test: (u) => (u.sec || 0) >= 3600 },
+  { id: "ops50", n: "Сделать 50 изменений карты в онлайне", gp: 100, test: (u) => (u.opsTotal || 0) >= 50 },
+  { id: "chat50", n: "Отправить 50 сообщений в чат", gp: 50, test: (u) => (u.chatTotal || 0) >= 50 },
+];
+// начисление за задания и достижения — только на сервере
+function progress(u, key, inc) {
+  const d = day();
+  if (!u.q || u.q.d !== d) u.q = { d, p: {}, done: [] };
+  u.q.p[key] = (u.q.p[key] || 0) + inc;
+  for (const q of QUESTS) if (!u.q.done.includes(q.id) && (u.q.p[q.id] || 0) >= q.goal) { u.q.done.push(q.id); u.gp = (u.gp || 0) + q.gp; }
+  u.ach = u.ach || [];
+  for (const a of ACHIEVE) if (!u.ach.includes(a.id) && a.test(u)) { u.ach.push(a.id); u.gp = (u.gp || 0) + a.gp; }
+}
+function gpView(u, role) {
+  const d = day(), q = u.q && u.q.d === d ? u.q : { p: {}, done: [] };
+  return {
+    gp: u.gp || 0, role, owned: role === "ADMIN" ? Object.keys(SHOP) : (u.owned || []), shop: SHOP,
+    quests: QUESTS.map((x) => ({ id: x.id, n: x.n, goal: x.goal, gp: x.gp, p: Math.min(x.goal, q.p[x.id] || 0), done: q.done.includes(x.id) })),
+    ach: ACHIEVE.map((a) => ({ id: a.id, n: a.n, gp: a.gp, done: (u.ach || []).includes(a.id) })),
+  };
+}
+const num = (v, a, b) => { v = Number(v); return Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : 0; };
 
 // ---------- комнаты
 function genCode() {
@@ -198,7 +237,7 @@ export async function handle(body, { store, env = {}, ip = "" }) {
       const user = await store.get("users/" + p.uid, { type: "json" });
       if (!user) fail(401, "Аккаунт не найден");
       const role = roleOf(user, env);
-      return { uid: p.uid, nick: user.nick, role, look: user.look ? cleanLook(user.look, role) : null };
+      return { uid: p.uid, nick: user.nick, role, look: user.look ? cleanLook(user.look, role, user) : null, ...gpView(user, role) };
     }
 
     case "profile_set": {
@@ -207,7 +246,7 @@ export async function handle(body, { store, env = {}, ip = "" }) {
       await update(store, "users/" + p.uid, (u) => {
         if (!u) fail(401, "Аккаунт не найден");
         role = roleOf(u, env);
-        out = cleanLook(body.look, role);
+        out = cleanLook(body.look, role, u);
         u.look = out; u.lookAt = now();
         return u;
       });
@@ -274,7 +313,7 @@ export async function handle(body, { store, env = {}, ip = "" }) {
       if (!meta.players[p.uid]) fail(403, "Вы не в этой комнате");
       let out;
       if (ev.type === "chat") {
-        const text = clean(ev.text, 300);
+        const text = censor(clean(ev.text, 300));
         if (!text) fail(400, "Пустое сообщение");
         out = { type: "chat", uid: p.uid, nick: p.nick, color: meta.players[p.uid].color, text };
       } else if (ev.type === "op") {
@@ -291,7 +330,83 @@ export async function handle(body, { store, env = {}, ip = "" }) {
         out = { type: "hash", uid: p.uid, hash: clean(ev.hash, 20), ver: parseInt(ev.ver, 10) || 0 };
       } else fail(400, "Неизвестное событие");
       const seq = await pushEvent(store, code, out);
+      if (out.type === "chat" || out.type === "op") {
+        try { await update(store, "users/" + p.uid, (u) => { if (!u) return undefined; if (out.type === "chat") { u.chatTotal = (u.chatTotal || 0) + 1; progress(u, "chat3", 1); } else { u.opsTotal = (u.opsTotal || 0) + 1; progress(u, "ops5", 1); } return u; }); } catch {}
+      }
       return { seq };
+    }
+
+    case "gp": {
+      const p = auth();
+      let view = null;
+      await update(store, "users/" + p.uid, (u) => {
+        if (!u) fail(401, "Аккаунт не найден");
+        const role = roleOf(u, env);
+        const fresh = !(u.q && u.q.d === day() && (u.q.p.login || 0) > 0);
+        if (fresh) progress(u, "login", 1);      // ежедневный вход
+        view = gpView(u, role);
+        return fresh ? u : undefined;
+      });
+      return view;
+    }
+
+    case "gp_buy": {
+      const p = auth();
+      const item = String(body.item || "");
+      if (!(item in SHOP)) fail(400, "Этот предмет нельзя купить");
+      let view = null;
+      await update(store, "users/" + p.uid, (u) => {
+        if (!u) fail(401, "Аккаунт не найден");
+        const role = roleOf(u, env);
+        u.owned = u.owned || [];
+        if (role === "ADMIN" || u.owned.includes(item)) { view = gpView(u, role); return undefined; }
+        if ((u.gp || 0) < SHOP[item]) fail(402, "Не хватает GeoPoints");
+        u.gp -= SHOP[item]; u.owned.push(item);
+        view = gpView(u, role);
+        return u;
+      });
+      return view;
+    }
+
+    case "pos3d": {
+      // позиции персонажей в 3D (и 2D-игроков — по центру их карты), только для игроков комнаты
+      const p = auth();
+      const code = clean(body.code, 8).toUpperCase();
+      const meta = await store.get(`room/${code}/meta`, { type: "json" });
+      if (!meta || meta.closed) fail(404, "Комната закрыта");
+      if (!meta.players[p.uid]) fail(403, "Вы не в этой комнате");
+      const b = body.s && typeof body.s === "object" ? body.s : {};
+      let extra = null;
+      if (body.full) {
+        const u = await store.get("users/" + p.uid, { type: "json" });
+        const role = roleOf(u, env);
+        extra = { role, look: cleanLook(u && u.look, role, u), owned: role === "ADMIN" ? Object.keys(SHOP) : ((u && u.owned) || []) };
+      }
+      let out = {};
+      await update(store, `room/${code}/p3d`, (doc) => {
+        doc = doc || { p: {} };
+        const prev = doc.p[p.uid] || {};
+        const owned = extra ? extra.owned : prev.owned || [];
+        const em = EMOTES_ALL.includes(b.em) && (EMOTES_BASE.includes(b.em) || owned.includes(b.em) || (extra ? extra.role : prev.role) === "ADMIN") ? b.em : null;
+        doc.p[p.uid] = {
+          nick: p.nick, color: meta.players[p.uid].color,
+          role: extra ? extra.role : prev.role || "PLAYER", look: extra ? extra.look : prev.look || null, owned,
+          mode: b.mode === "3d" ? "3d" : "2d", x: num(b.x, -20000, 20000), y: num(b.y, -20000, 20000), z: num(b.z, -50, 400), h: num(b.h, -100, 100),
+          sp: num(b.sp, 0, 30), an: clean(b.an, 8), em, es: parseInt(b.es, 10) || 0, side: clean(b.side, 8), t: now(),
+        };
+        for (const [k, v] of Object.entries(doc.p)) if (now() - v.t > 15000) delete doc.p[k];
+        out = doc.p;
+        return doc;
+      });
+      const list = Object.entries(out).filter(([uid]) => uid !== p.uid).map(([uid, v]) => { const { owned, ...rest } = v; return { uid, ...rest }; });
+      return { players: list, t: now() };
+    }
+
+    case "report": {
+      const p = auth();
+      const rep = { by: p.uid, byNick: p.nick, code: clean(body.code, 8), uid: clean(body.uid, 40), nick: clean(body.nick, 20), text: clean(body.text, 300), seq: parseInt(body.seq, 10) || 0, t: now() };
+      await update(store, "reports", (doc) => { doc = doc || { list: [] }; doc.list.push(rep); if (doc.list.length > 500) doc.list = doc.list.slice(-500); return doc; });
+      return { ok: true };
     }
 
     case "snap": {
@@ -329,7 +444,10 @@ export async function handle(body, { store, env = {}, ip = "" }) {
         const since = u.lastBeat ? (now() - u.lastBeat) / 1000 : 60;
         added = Math.floor(Math.min(want, since + 5));
         if (added <= 0) { total = u.sec || 0; return undefined; }
-        u.sec = (u.sec || 0) + added; u.lastBeat = now(); total = u.sec; nick = u.nick;
+        const before = u.sec || 0;
+        u.sec = before + added; u.lastBeat = now(); total = u.sec; nick = u.nick;
+        u.gp = (u.gp || 0) + Math.floor(u.sec / 60) - Math.floor(before / 60);   // 1 GeoPoint за минуту онлайна
+        progress(u, "online10", added);
         return u;
       });
       if (added > 0) {
